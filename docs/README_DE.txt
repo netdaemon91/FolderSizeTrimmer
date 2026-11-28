@@ -81,4 +81,3 @@ Zum Starten ohne CMD:
   powershell.exe -NoProfile -STA -ExecutionPolicy Bypass -File "FolderSizeTrimmer.ps1"
 
 Original idea: NetDaemon
-https://ntdmn.xyz/
