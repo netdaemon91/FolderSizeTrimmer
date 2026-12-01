@@ -1,0 +1,124 @@
+name: Windows release build
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  package:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Check release version
+        id: version
+        shell: pwsh
+        run: |
+          $version = [regex]::Match((Get-Content FolderSizeTrimmer.ps1 -Raw), '(?m)^# Folder Size Trimmer (\d+\.\d+)\r?$').Groups[1].Value
+          if (-not (Select-String -Path Localization.ps1 -SimpleMatch "'Version $version'" -Quiet)) { throw 'About version does not match' }
+          if ($version -notmatch '^\d+\.\d+(?:\.\d+)?(?:-[0-9A-Za-z.-]+)?$') { throw 'Missing or invalid project version' }
+          if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -cne "v$version") {
+            throw "Tag $env:GITHUB_REF_NAME does not match project version $version"
+          }
+          "value=$version" >> $env:GITHUB_OUTPUT
+      - name: Validate Windows PowerShell 5.1 and package
+        shell: powershell
+        run: |
+          $files = @('FolderSizeTrimmer.ps1', 'Localization.ps1', 'Start-FolderSizeTrimmer.cmd', 'README.md')
+          foreach ($file in $files | Where-Object { $_ -like '*.ps1' }) {
+            $tokens = $null
+            $errors = $null
+            $null = [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $file), [ref]$tokens, [ref]$errors)
+            if ($errors.Count) { throw ($errors | Out-String) }
+          }
+          $null = New-Item -ItemType Directory release
+          $zip = 'release/FolderSizeTrimmer-${{ steps.version.outputs.value }}-windows.zip'
+          Compress-Archive -LiteralPath $files -DestinationPath $zip
+          Expand-Archive -LiteralPath $zip -DestinationPath unpacked
+          foreach ($file in $files) {
+            if ((Get-FileHash $file).Hash -ne (Get-FileHash "unpacked/$file").Hash) {
+              throw "Packaged file differs: $file"
+            }
+          }
+      - name: Verify packaged application starts
+        shell: pwsh
+        run: |
+          $smoke = 'unpacked'
+          $exe = Join-Path $env:SystemRoot 'System32/WindowsPowerShell/v1.0/powershell.exe'
+          $script = (Resolve-Path "$smoke/FolderSizeTrimmer.ps1").Path
+          $app = Start-Process $exe -ArgumentList "-NoLogo -NoProfile -STA -ExecutionPolicy Bypass -File `"$script`"" -PassThru
+          try {
+            $deadline = (Get-Date).AddSeconds(30)
+            do {
+              Start-Sleep -Milliseconds 500
+              $app.Refresh()
+              if ($app.HasExited) { throw "Application exited during startup (code $($app.ExitCode))" }
+            } until ($app.MainWindowHandle -ne 0 -or (Get-Date) -ge $deadline)
+            if ($app.MainWindowHandle -eq 0) { throw 'Application window did not appear' }
+          } finally {
+            if (-not $app.HasExited) { $app.Kill(); $app.WaitForExit() }
+          }
+      - name: Create checksums and verify release files
+        shell: pwsh
+        run: |
+          $packages = @(Get-ChildItem release -Filter '*.zip' -File)
+          if ($packages.Count -ne 1) { throw 'Unexpected release package count' }
+          $checksums = foreach ($package in $packages) {
+            $hash = (Get-FileHash -LiteralPath $package.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $($package.Name)"
+          }
+          $checksums | Set-Content release/SHA256SUMS.txt -Encoding ascii
+      - name: Publish new GitHub release
+        if: github.ref_type == 'tag'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $assets = @(Get-ChildItem release -File | Select-Object -ExpandProperty FullName)
+          $notes = @'
+          Portable release for Windows 10 and 11 with Windows PowerShell 5.1. Extract the entire ZIP and open Start-FolderSizeTrimmer.cmd.
+          
+          Version 0.4 includes both deletion orders, protected files, a deletion preview, and German and English controls. Confirm only after reviewing the preview. File deletion is permanent.
+          
+          SHA256SUMS.txt contains the package checksum.
+          '@
+          $notesFile = Join-Path $env:RUNNER_TEMP 'release-notes.md'
+          $notes | Set-Content $notesFile -Encoding utf8
+          $options = @()
+          if ($env:GITHUB_REF_NAME.Contains('-')) { $options += '--prerelease' }
+
+          if ($env:GITHUB_REF_NAME -ne 'v0.4') {
+            $notesFile = $null
+            $options += '--generate-notes'
+          } else {
+            $options += @('--notes-file', $notesFile)
+          }
+          gh release create $env:GITHUB_REF_NAME @assets --verify-tag --draft --title "Folder Size Trimmer $env:GITHUB_REF_NAME" @options
+          if ($LASTEXITCODE -ne 0) { throw 'Could not create and upload the release draft' }
+
+          $uploaded = gh release view $env:GITHUB_REF_NAME --json isDraft,assets | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0 -or -not $uploaded.isDraft -or $uploaded.assets.Count -ne $assets.Count) {
+            throw 'Release draft assets could not be verified'
+          }
+          foreach ($asset in $assets) {
+            $file = Get-Item -LiteralPath $asset
+            $match = @($uploaded.assets | Where-Object { $_.name -ceq $file.Name -and $_.size -eq $file.Length })
+            if ($match.Count -ne 1) { throw "Uploaded asset does not match $($file.Name)" }
+          }
+
+          gh release edit $env:GITHUB_REF_NAME --draft=false
+          if ($LASTEXITCODE -ne 0) { throw 'Could not publish the verified release draft' }
