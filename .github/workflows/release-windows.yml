@@ -10,7 +10,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: windows-release-${{ github.ref }}
+  group: windows-release
   cancel-in-progress: false
 
 jobs:
@@ -83,11 +83,27 @@ jobs:
           }
           $checksums | Set-Content release/SHA256SUMS.txt -Encoding ascii
       - name: Publish new GitHub release
-        if: github.ref_type == 'tag'
+        if: >-
+          github.ref_type == 'tag' ||
+          (github.event_name == 'push' && github.ref == 'refs/heads/main' &&
+           github.event.head_commit.message == 'Publish verified Windows release v0.4')
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          $tag = 'v${{ steps.version.outputs.value }}'
+          if ($env:GITHUB_REF_TYPE -eq 'tag') {
+            $target = @('--verify-tag')
+          } else {
+            if ($tag -cne 'v0.4') { throw 'Unexpected first release version' }
+            $tagRefs = @(gh api "repos/$env:GITHUB_REPOSITORY/git/matching-refs/tags/$tag" --jq '.[].ref')
+            if ($LASTEXITCODE -ne 0) { throw 'Could not list existing tags' }
+            if ($tagRefs -contains "refs/tags/$tag") { throw "Tag $tag already exists" }
+            $target = @('--target', $env:GITHUB_SHA)
+          }
+          $existing = @(gh api "repos/$env:GITHUB_REPOSITORY/releases" --paginate --jq '.[].tag_name')
+          if ($LASTEXITCODE -ne 0) { throw 'Could not list existing releases' }
+          if ($existing -contains $tag) { throw "Release $tag already exists" }
           $assets = @(Get-ChildItem release -File | Select-Object -ExpandProperty FullName)
           $notes = @'
           Portable release for Windows 10 and 11 with Windows PowerShell 5.1. Extract the entire ZIP and open Start-FolderSizeTrimmer.cmd.
@@ -99,18 +115,17 @@ jobs:
           $notesFile = Join-Path $env:RUNNER_TEMP 'release-notes.md'
           $notes | Set-Content $notesFile -Encoding utf8
           $options = @()
-          if ($env:GITHUB_REF_NAME.Contains('-')) { $options += '--prerelease' }
+          if ($tag.Contains('-')) { $options += '--prerelease' }
 
-          if ($env:GITHUB_REF_NAME -ne 'v0.4') {
-            $notesFile = $null
+          if ($tag -ne 'v0.4') {
             $options += '--generate-notes'
           } else {
             $options += @('--notes-file', $notesFile)
           }
-          gh release create $env:GITHUB_REF_NAME @assets --verify-tag --draft --title "Folder Size Trimmer $env:GITHUB_REF_NAME" @options
+          gh release create $tag @assets @target --draft --title "Folder Size Trimmer $tag" @options
           if ($LASTEXITCODE -ne 0) { throw 'Could not create and upload the release draft' }
 
-          $uploaded = gh release view $env:GITHUB_REF_NAME --json isDraft,assets | ConvertFrom-Json
+          $uploaded = gh release view $tag --json isDraft,assets | ConvertFrom-Json
           if ($LASTEXITCODE -ne 0 -or -not $uploaded.isDraft -or $uploaded.assets.Count -ne $assets.Count) {
             throw 'Release draft assets could not be verified'
           }
@@ -120,5 +135,5 @@ jobs:
             if ($match.Count -ne 1) { throw "Uploaded asset does not match $($file.Name)" }
           }
 
-          gh release edit $env:GITHUB_REF_NAME --draft=false
+          gh release edit $tag --draft=false
           if ($LASTEXITCODE -ne 0) { throw 'Could not publish the verified release draft' }
